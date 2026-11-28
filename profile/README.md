@@ -5,7 +5,7 @@
 <!-- hraness-products:start -->
 
 - [DAWN](https://dawnav.com): Piano roll studio.
-- [OH](https://oh.computer): Keeps your coding agents working.
+- [OH](https://oh.computer): Manage Claude Code and Codex sessions on your Mac.
 - [Sponge](https://sponge.computer): Reading and notes.
 - [Yaptake](https://yaptake.com): Video editor for Mac.
 - [Textmock](https://textmock.com): iMessage mockups.
