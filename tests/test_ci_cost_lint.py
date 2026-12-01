@@ -128,6 +128,60 @@ jobs:
         self.assertTrue(any("setup-node" in f.message for f in findings))
         self.assertFalse(any("setup-python" in f.message for f in findings))
 
+    def test_pr_artifact_retention(self):
+        text = """
+on: [pull_request, push]
+concurrency: {group: x, cancel-in-progress: false}
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: default
+        uses: actions/upload-artifact@v4
+        with: {name: a, path: x}
+      - name: week
+        uses: actions/upload-artifact@v4
+        with: {name: b, path: x, retention-days: 7}
+      - name: falsy
+        uses: actions/upload-artifact@v4
+        with: {name: c, path: x, retention-days: "${{ github.event_name == 'pull_request' && 0 || 7 }}"}
+      - name: merged
+        uses: actions/upload-artifact/merge@v4
+        with: {name: d, pattern: x-*}
+      - name: day
+        uses: actions/upload-artifact@v4
+        with: {name: e, path: x, retention-days: 1}
+      - name: pr-day
+        uses: actions/upload-artifact@v4
+        with: {name: f, path: x, retention-days: "${{ github.event_name == 'pull_request' && 1 || 7 }}"}
+      - name: main-only
+        uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with: {name: g, path: x}
+"""
+        findings = lint_mod.lint_workflow("ci.yml", text)
+        self.assertEqual([(f.rule, f.message.split(":")[0]) for f in findings],
+                         [("pr-artifact-retention", n) for n in ("default", "week", "falsy", "merged")])
+        self.assertIn("kept the repository's default retention", findings[0].message)
+        self.assertIn("kept 7 days", findings[1].message)
+
+    def test_artifact_marker_and_workflows_without_pull_requests_are_exempt(self):
+        job = """
+jobs:
+  a:
+    # cost-lint: artifact-retention (the nightly trend reads these)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/upload-artifact@v4
+        with: {name: kept, path: x}
+"""
+        self.assertEqual(rules("on: pull_request\nconcurrency: x\n" + job), [])
+        unmarked = job.replace("    # cost-lint: artifact-retention (the nightly trend reads these)\n", "")
+        self.assertEqual(rules("on: pull_request\nconcurrency: x\n" + unmarked), [("a", "pr-artifact-retention")])
+        self.assertEqual(rules("on: push\nconcurrency: x\n" + unmarked), [])
+
     def test_negated_main_guard_still_saves_on_pull_requests(self):
         step = "      - uses: actions/cache/save@v5\n        if: {guard}\n        with: {{path: x, key: y}}\n"
         head = "on: pull_request\nconcurrency: {group: x, cancel-in-progress: true}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"

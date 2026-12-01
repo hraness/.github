@@ -18,6 +18,12 @@ branch of --repo through `gh api`. Rules (see the hraness-ci block in AGENTS.md)
                   main-only `if`, Swatinem/rust-cache without `save-if`,
                   setup-node/setup-python `cache:`, setup-uv caching without
                   `save-cache`
+  pr-artifact-retention
+                  a pull_request workflow's actions/upload-artifact step that
+                  keeps a pull request's artifact more than 1 day; set
+                  `retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}`,
+                  guard the step to main, or mark the job
+                  `# cost-lint: artifact-retention` when a later run reads it
   no-timeout      a job without `timeout-minutes`
   shared-secret   (private) a job on the shared `hraness-cf` label that holds a
                   secret other than GITHUB_TOKEN, uses an `environment`, or asks
@@ -51,6 +57,26 @@ MAIN_ONLY = re.compile(
     r"|github\.ref_name\s*==\s*['\"]main['\"]"
     r"|event_name\s*(==\s*'(push|schedule|workflow_dispatch)'|!=\s*'pull_request')"
 )
+# A pull request's next push replaces its artifacts, and every artifact counts against the
+# organization's included Actions storage; when that runs out, every upload fails.
+ARTIFACT_MARKER = "cost-lint: artifact-retention"
+PR_ARTIFACT_DAYS = 1
+PR_DAYS = re.compile(r"github\.event_name\s*==\s*['\"]pull_request['\"]\s*&&\s*(\d+)\s*\|\|")
+
+
+def pr_retention_days(value: object) -> int | None:
+    """Days a pull request run keeps an upload-artifact artifact, or None for the repository default."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        days = value
+    elif str(value or "").strip().isdigit():
+        days = int(str(value).strip())
+    else:
+        match = PR_DAYS.search(str(value or ""))
+        days = int(match.group(1)) if match else 0
+    # 0 asks for the default; in `&& 0 ||` it is falsy, so the other branch wins.
+    return days or None
 
 
 @dataclass
@@ -200,7 +226,16 @@ def lint_workflow(name: str, text: str) -> list[Finding]:
             guard = f"{job_if} {step.get('if', '')}"
             label = step.get("name") or uses
             problem = None
-            if action == "actions/cache":
+            rule = "pr-cache-save"
+            if action in ("actions/upload-artifact", "actions/upload-artifact/merge"):
+                days = pr_retention_days(with_.get("retention-days"))
+                if (days is None or days > PR_ARTIFACT_DAYS) and not MAIN_ONLY.search(guard) and ARTIFACT_MARKER not in raw.get(job_id, ""):
+                    rule = "pr-artifact-retention"
+                    kept = f"{days} days" if days else "the repository's default retention"
+                    problem = (f"a pull request's artifact is kept {kept}, though its next push replaces it; set "
+                               "retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}, guard the step to main, "
+                               f"or mark the job `# {ARTIFACT_MARKER}` when a later run reads it")
+            elif action == "actions/cache":
                 problem = "actions/cache also saves on pull requests; use actions/cache/restore on pull requests and actions/cache/save on main"
             elif action == "actions/cache/save" and not MAIN_ONLY.search(guard):
                 problem = "actions/cache/save is reachable on pull_request; guard it with if: github.ref == 'refs/heads/main'"
@@ -211,7 +246,7 @@ def lint_workflow(name: str, text: str) -> list[Finding]:
             elif action == "astral-sh/setup-uv" and str(with_.get("enable-cache", "")).lower() == "true" and "save-cache" not in with_:
                 problem = "setup-uv saves its cache on pull requests; set save-cache: ${{ github.ref == 'refs/heads/main' }}"
             if problem:
-                findings.append(Finding(name, job_id, "pr-cache-save", f"{label}: {problem}"))
+                findings.append(Finding(name, job_id, rule, f"{label}: {problem}"))
     return findings
 
 
