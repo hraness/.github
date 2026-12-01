@@ -7,7 +7,7 @@
 - [DAWN](https://dawnav.com): Piano roll studio.
 - [OHputer](https://oh.computer): Run a swarm of coding agents across your own machines.
 - [Sponge](https://sponge.computer): Save web articles and PDFs for later.
-- [Yaptake](https://yaptake.com): Video editor for Mac.
+- [Yaptake](https://yaptake.com): Edit video by transcript on your Mac.
 - [Textmock](https://textmock.com): iMessage mockups.
 - [yiii](https://yiii.io): Learn languages faster (ZH + ES).
 - [aicharts](https://aicharts.io): Compare coding models by Terminal-Bench score and cost per task.
