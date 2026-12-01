@@ -25,8 +25,8 @@ branch of --repo through `gh api`. Rules (see the hraness-ci block in AGENTS.md)
                   guard the step to main, or, when a later run reads it, mark
                   the job `# cost-lint: artifact-retention` inside the job, such
                   as at the end of its `runs-on:` line. A guard with `||` or
-                  `!(` is not main-only. pull_request_target workflows are not
-                  read by this rule
+                  `!(` is not main-only. A workflow triggered only by
+                  pull_request_target is not read by this rule
   no-timeout      a job without `timeout-minutes`
   shared-secret   (private) a job on the shared `hraness-cf` label that holds a
                   secret other than GITHUB_TOKEN, uses an `environment`, or asks
@@ -86,7 +86,7 @@ def pr_retention_days(value: object) -> int | None:
 def main_only(condition: object) -> bool:
     """An `if:` that holds only on main. With `||` or a negated group it can still hold on a pull request."""
     text = str(condition or "")
-    return bool(MAIN_ONLY.search(text)) and "||" not in text and "!(" not in text
+    return bool(MAIN_ONLY.search(text)) and "||" not in text and not re.search(r"!\s*\(", text)
 
 
 @dataclass

@@ -220,6 +220,7 @@ jobs:
             ("github.ref != 'refs/heads/main'", [("a", "pr-cache-save")]),
             ("github.event_name != 'pull_request' || !github.event.pull_request.draft", [("a", "pr-cache-save")]),
             ("\"${{ !(github.ref == 'refs/heads/main') }}\"", [("a", "pr-cache-save")]),
+            ("\"${{ ! (github.ref == 'refs/heads/main') }}\"", [("a", "pr-cache-save")]),
             ("github.ref == 'refs/heads/main'", []),
             ('github.ref_name == "main"', []),
         ):
