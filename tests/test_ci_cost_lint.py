@@ -159,12 +159,41 @@ jobs:
         uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main'
         with: {name: g, path: x}
+      - name: unread
+        uses: actions/upload-artifact@v4
+        with: {name: h, path: x, retention-days: "${{ env.DAYS }}"}
+      - name: negative
+        uses: actions/upload-artifact@v4
+        with: {name: i, path: x, retention-days: -1}
+  ready:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: draft-guard
+        uses: actions/upload-artifact@v4
+        with: {name: j, path: x}
+      - name: failure-or-main
+        if: failure() || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with: {name: k, path: x}
+  main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: main-job
+        uses: actions/upload-artifact@v4
+        with: {name: l, path: x}
 """
         findings = lint_mod.lint_workflow("ci.yml", text)
-        self.assertEqual([(f.rule, f.message.split(":")[0]) for f in findings],
-                         [("pr-artifact-retention", n) for n in ("default", "week", "falsy", "merged")])
-        self.assertIn("kept the repository's default retention", findings[0].message)
-        self.assertIn("kept 7 days", findings[1].message)
+        names = ("default", "week", "falsy", "merged", "unread", "negative", "draft-guard", "failure-or-main")
+        self.assertEqual([(f.rule, f.message.split(":")[0]) for f in findings], [("pr-artifact-retention", n) for n in names])
+        kept = {f.message.split(":")[0]: f.message for f in findings}
+        self.assertIn("kept for the repository's default retention", kept["default"])
+        self.assertIn("kept 7 days", kept["week"])
+        self.assertIn("kept for a retention the lint cannot read as 1 day", kept["falsy"])
+        self.assertIn("kept for the repository's default retention", kept["negative"])
 
     def test_artifact_marker_and_workflows_without_pull_requests_are_exempt(self):
         job = """
@@ -181,12 +210,16 @@ jobs:
         unmarked = job.replace("    # cost-lint: artifact-retention (the nightly trend reads these)\n", "")
         self.assertEqual(rules("on: pull_request\nconcurrency: x\n" + unmarked), [("a", "pr-artifact-retention")])
         self.assertEqual(rules("on: push\nconcurrency: x\n" + unmarked), [])
+        # pull_request_target runs on the base branch, where this rule cannot tell its runs apart.
+        self.assertEqual(rules("on: pull_request_target\nconcurrency: x\n" + unmarked), [])
 
     def test_negated_main_guard_still_saves_on_pull_requests(self):
         step = "      - uses: actions/cache/save@v5\n        if: {guard}\n        with: {{path: x, key: y}}\n"
         head = "on: pull_request\nconcurrency: {group: x, cancel-in-progress: true}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"
         for guard, expected in (
             ("github.ref != 'refs/heads/main'", [("a", "pr-cache-save")]),
+            ("github.event_name != 'pull_request' || !github.event.pull_request.draft", [("a", "pr-cache-save")]),
+            ("\"${{ !(github.ref == 'refs/heads/main') }}\"", [("a", "pr-cache-save")]),
             ("github.ref == 'refs/heads/main'", []),
             ('github.ref_name == "main"', []),
         ):
