@@ -6,7 +6,7 @@ A release page is the first thing many people read about a version: someone deci
 
 ## The page
 
-**Title:** the product name from the portfolio registry, a space, and the tag, such as `Oh v0.12.1` or `Ghostget v0.18.38`. Use the name, not the package name or the repository name.
+**Title:** the product name from the portfolio registry, a space, and the tag, such as `Oh v0.12.1` or `Yaptake v1.2.0`. Use the name, not the package name or the repository name.
 
 **Body,** in this order:
 

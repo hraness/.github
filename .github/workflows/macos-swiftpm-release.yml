@@ -1,0 +1,570 @@
+# Reusable macOS SwiftPM release workflow.
+#
+# Builds, Developer ID signs, notarizes, staples, optionally packages a DMG
+# and Sparkle appcast.xml, generates SHA256SUMS, and publishes a GitHub Release.
+#
+# Call from a repository's release workflow (the caller owns concurrency):
+#
+#   jobs:
+#     release:
+#       uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@main
+#       with:
+#         app_name: Vapor
+#         version: 0.2.0
+#       secrets: inherit
+name: macOS SwiftPM Release
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: macOS application bundle name without .app (e.g. Vapor, VaporBrowser)
+        required: true
+        type: string
+      bundle_script:
+        description: Path to the repository script that builds and bundles the .app
+        required: false
+        type: string
+        default: scripts/bundle-app.sh
+      version:
+        description: Release semver without leading v (e.g. 0.2.0)
+        required: true
+        type: string
+      build_number:
+        description: Optional monotonic build number for Sparkle CFBundleVersion
+        required: false
+        type: string
+        default: ''
+      create_dmg:
+        description: Package, sign, notarize, and staple a macOS .dmg alongside the .zip
+        required: false
+        type: boolean
+        default: false
+      enable_sparkle:
+        description: Sign the release .zip with Sparkle Ed25519 and emit dist/appcast.xml
+        required: false
+        type: boolean
+        default: false
+      sparkle_release_notes_url:
+        description: Optional release notes URL for Sparkle appcast.xml
+        required: false
+        type: string
+        default: ''
+      minimum_system_version:
+        description: Minimum macOS version string (e.g. 14.0)
+        required: false
+        type: string
+        default: '14.0'
+      changelog_path:
+        description: Path to CHANGELOG.md for extracting release notes
+        required: false
+        type: string
+        default: CHANGELOG.md
+      extra_release_files:
+        description: Optional newline-separated list of additional files to attach to the release
+        required: false
+        type: string
+        default: ''
+    secrets:
+      APPLE_DEVELOPER_ID_P12_BASE64:
+        description: Base64-encoded Developer ID Application .p12 certificate
+        required: true
+      APPLE_DEVELOPER_ID_P12_PASSWORD:
+        description: Password for the Developer ID Application .p12 certificate
+        required: true
+      APPLE_NOTARY_KEY_ID:
+        description: App Store Connect API Key ID for notarization
+        required: true
+      APPLE_NOTARY_ISSUER_ID:
+        description: Optional App Store Connect Issuer ID (omit for Individual API keys on Xcode 16.3+)
+        required: false
+      APPLE_NOTARY_KEY_P8:
+        description: App Store Connect API private key (.p8), raw PEM or base64-encoded PEM
+        required: true
+      SPARKLE_ED25519_PRIVATE_KEY:
+        description: Sparkle Ed25519 private key (required when enable_sparkle is true)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release ${{ inputs.app_name }} v${{ inputs.version }}
+    runs-on: macos-15 # cost-lint: native-surface
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          BUNDLE_SCRIPT: ${{ inputs.bundle_script }}
+          VERSION: ${{ inputs.version }}
+          ENABLE_SPARKLE: ${{ inputs.enable_sparkle }}
+          SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APP_NAME" ]]; then
+            echo "error: app_name must not be empty" >&2
+            exit 1
+          fi
+          if [[ -z "$VERSION" || "$VERSION" == v* ]]; then
+            echo "error: version must be a semver string without a leading 'v' (got '$VERSION')" >&2
+            exit 1
+          fi
+          if [[ ! -f "$BUNDLE_SCRIPT" ]]; then
+            echo "error: bundle_script not found at '$BUNDLE_SCRIPT'" >&2
+            exit 1
+          fi
+          if [[ "$ENABLE_SPARKLE" == "true" && -z "$SPARKLE_ED25519_PRIVATE_KEY" ]]; then
+            echo "error: SPARKLE_ED25519_PRIVATE_KEY secret is required when enable_sparkle is true" >&2
+            exit 1
+          fi
+
+      - name: Select newest Xcode 16.3+
+        run: |
+          set -euo pipefail
+          best_app="$(python3 - <<'PY'
+          import glob, os, plistlib, re, sys
+
+          candidates = []
+          for app in glob.glob("/Applications/Xcode*.app"):
+              plist_path = os.path.join(app, "Contents", "Info.plist")
+              if not os.path.isfile(plist_path):
+                  continue
+              try:
+                  with open(plist_path, "rb") as fh:
+                      info = plistlib.load(fh)
+              except Exception:
+                  continue
+              ver_str = str(info.get("CFBundleShortVersionString", ""))
+              parts = [int(x) for x in re.findall(r"\d+", ver_str)]
+              while len(parts) < 3:
+                  parts.append(0)
+              ver_tuple = tuple(parts[:3])
+              candidates.append((ver_tuple, ver_str, app))
+
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          for ver_tuple, ver_str, app in candidates:
+              print(f"Found {app} (version {ver_str})", file=sys.stderr)
+
+          eligible = [c for c in candidates if c[0] >= (16, 3, 0)]
+          if not eligible:
+              print("error: no Xcode 16.3+ installation found in /Applications", file=sys.stderr)
+              sys.exit(1)
+          print(eligible[0][2])
+          PY
+          )"
+          echo "Selecting $best_app"
+          sudo xcode-select -s "$best_app/Contents/Developer"
+          xcodebuild -version
+          swift --version
+          xcrun notarytool --version
+
+      - name: Import Developer ID signing certificate
+        env:
+          P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$P12_BASE64" ]]; then
+            echo "error: APPLE_DEVELOPER_ID_P12_BASE64 is empty" >&2
+            exit 1
+          fi
+
+          keychain_path="$RUNNER_TEMP/release-signing.keychain-db"
+          keychain_pass="$(openssl rand -base64 24)"
+          echo "::add-mask::$keychain_pass"
+
+          p12_path="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$p12_path"
+          chmod 600 "$p12_path"
+
+          security create-keychain -p "$keychain_pass" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_pass" "$keychain_path"
+          security import "$p12_path" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path"
+          rm -f "$p12_path"
+
+          existing_keychains=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            if [[ -n "$kc" ]]; then
+              existing_keychains+=("$kc")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
+
+          identity="$(security find-identity -v -p codesigning "$keychain_path" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+          if [[ -z "$identity" ]]; then
+            echo "error: imported .p12 does not contain a valid Developer ID Application identity" >&2
+            security find-identity -v -p codesigning "$keychain_path" >&2 || true
+            exit 1
+          fi
+
+          echo "Detected signing identity: $identity"
+          {
+            echo "APPLE_DEVELOPER_ID=$identity"
+            echo "SIGNING_KEYCHAIN_PATH=$keychain_path"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and bundle app
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          BUNDLE_SCRIPT: ${{ inputs.bundle_script }}
+          VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          MINIMUM_SYSTEM_VERSION: ${{ inputs.minimum_system_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          help_text="$(bash "$BUNDLE_SCRIPT" --help 2>&1 || true)"
+          out_arg="dist/${APP_NAME}.app"
+          if printf '%s\n' "$help_text" | grep -qE -- '--out[[:space:]]+<dir>|Output directory'; then
+            out_arg="dist"
+          fi
+
+          bundle_args=(--version "$VERSION" --out "$out_arg")
+          if [[ -n "$BUILD_NUMBER" ]] && printf '%s\n' "$help_text" | grep -q -- '--build-number'; then
+            bundle_args+=(--build-number "$BUILD_NUMBER")
+          fi
+
+          bash "$BUNDLE_SCRIPT" "${bundle_args[@]}"
+
+          # Normalize if the bundle script treated --out dist/<App>.app as a directory.
+          if [[ -d "dist/${APP_NAME}.app/${APP_NAME}.app" && ! -d "dist/${APP_NAME}.app/Contents" ]]; then
+            tmp_app="$RUNNER_TEMP/${APP_NAME}.app"
+            rm -rf "$tmp_app"
+            mv "dist/${APP_NAME}.app/${APP_NAME}.app" "$tmp_app"
+            rm -rf "dist/${APP_NAME}.app"
+            mv "$tmp_app" "dist/${APP_NAME}.app"
+          fi
+
+          if [[ ! -d "dist/${APP_NAME}.app" ]]; then
+            echo "error: expected bundled app at dist/${APP_NAME}.app" >&2
+            ls -la dist >&2 || true
+            exit 1
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "dist/${APP_NAME}.app"
+
+      - name: Prepare notarization key
+        env:
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          key_path="$RUNNER_TEMP/AuthKey.p8"
+          python3 - "$key_path" <<'PY'
+          import base64, os, sys
+
+          key_path = sys.argv[1]
+          raw = os.environ.get("APPLE_NOTARY_KEY_P8", "")
+          if not raw.strip():
+              sys.exit("error: APPLE_NOTARY_KEY_P8 is empty")
+
+          if "BEGIN PRIVATE KEY" in raw:
+              pem = raw.replace("\\n", "\n") if "\n" not in raw.strip() else raw
+          else:
+              cleaned = "".join(raw.split())
+              pem = base64.b64decode(cleaned).decode("utf-8")
+
+          if "BEGIN PRIVATE KEY" not in pem:
+              sys.exit("error: APPLE_NOTARY_KEY_P8 did not decode to a valid PEM private key")
+
+          if not pem.endswith("\n"):
+              pem += "\n"
+          with open(key_path, "w", encoding="utf-8") as fh:
+              fh.write(pem)
+          os.chmod(key_path, 0o600)
+          PY
+
+      - name: Notarize, staple, and archive .app
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          notary_zip="$RUNNER_TEMP/${APP_NAME}-notary.zip"
+          ditto -c -k --norsrc --noextattr --noacl --keepParent "dist/${APP_NAME}.app" "$notary_zip"
+
+          notary_args=(
+            submit "$notary_zip"
+            --key "$RUNNER_TEMP/AuthKey.p8"
+            --key-id "$APPLE_NOTARY_KEY_ID"
+            --wait
+          )
+          if [[ -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            notary_args+=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+          fi
+          xcrun notarytool "${notary_args[@]}"
+
+          xcrun stapler staple "dist/${APP_NAME}.app"
+          xcrun stapler validate "dist/${APP_NAME}.app"
+
+          release_zip="dist/${APP_NAME}-${VERSION}-macos.zip"
+          rm -f "$release_zip"
+          ditto -c -k --norsrc --noextattr --noacl --keepParent "dist/${APP_NAME}.app" "$release_zip"
+
+      - name: Create, sign, notarize, and staple .dmg
+        if: ${{ inputs.create_dmg }}
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          stage_dir="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+          ditto "dist/${APP_NAME}.app" "$stage_dir/${APP_NAME}.app"
+          ln -s /Applications "$stage_dir/Applications"
+
+          dmg_path="dist/${APP_NAME}-${VERSION}-macos.dmg"
+          rm -f "$dmg_path"
+          hdiutil create \
+            -volname "$APP_NAME" \
+            -srcfolder "$stage_dir" \
+            -ov \
+            -format UDZO \
+            -imagekey zlib-level=9 \
+            "$dmg_path"
+
+          codesign --force --timestamp --sign "$APPLE_DEVELOPER_ID" "$dmg_path"
+          codesign --verify --strict --verbose=2 "$dmg_path"
+
+          notary_args=(
+            submit "$dmg_path"
+            --key "$RUNNER_TEMP/AuthKey.p8"
+            --key-id "$APPLE_NOTARY_KEY_ID"
+            --wait
+          )
+          if [[ -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            notary_args+=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+          fi
+          xcrun notarytool "${notary_args[@]}"
+
+          xcrun stapler staple "$dmg_path"
+          xcrun stapler validate "$dmg_path"
+
+      - name: Sign Sparkle update and generate appcast.xml
+        if: ${{ inputs.enable_sparkle }}
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          MINIMUM_SYSTEM_VERSION: ${{ inputs.minimum_system_version }}
+          SPARKLE_RELEASE_NOTES_URL: ${{ inputs.sparkle_release_notes_url }}
+          SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
+          SPARKLE_TOOLS_VERSION: 2.7.0
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sign_update=""
+          if [[ -x ".build/artifacts/sparkle/Sparkle/bin/sign_update" ]]; then
+            sign_update=".build/artifacts/sparkle/Sparkle/bin/sign_update"
+          elif [[ -d ".build/artifacts" ]]; then
+            sign_update="$(find .build/artifacts -name sign_update -type f -perm +111 | head -n 1 || true)"
+          fi
+
+          if [[ -z "$sign_update" ]]; then
+            sparkle_dir="$RUNNER_TEMP/sparkle"
+            rm -rf "$sparkle_dir"
+            mkdir -p "$sparkle_dir"
+            curl -fsSLo "$sparkle_dir/Sparkle.tar.xz" \
+              "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_TOOLS_VERSION}/Sparkle-${SPARKLE_TOOLS_VERSION}.tar.xz"
+            tar -xf "$sparkle_dir/Sparkle.tar.xz" -C "$sparkle_dir"
+            sign_update="$sparkle_dir/bin/sign_update"
+          fi
+
+          if [[ ! -x "$sign_update" ]]; then
+            echo "error: Sparkle sign_update tool not found" >&2
+            exit 1
+          fi
+
+          key_file="$RUNNER_TEMP/sparkle_ed25519.key"
+          printf '%s\n' "$SPARKLE_ED25519_PRIVATE_KEY" > "$key_file"
+          chmod 600 "$key_file"
+
+          zip_path="dist/${APP_NAME}-${VERSION}-macos.zip"
+          sig_output="$("$sign_update" --ed-key-file "$key_file" "$zip_path")"
+          ed_sig="$(printf '%s\n' "$sig_output" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+          if [[ -z "$ed_sig" ]]; then
+            echo "error: failed to extract sparkle:edSignature from sign_update output" >&2
+            exit 1
+          fi
+          zip_len="$(stat -f%z "$zip_path")"
+
+          python3 - "$ed_sig" "$zip_len" <<'PY'
+          import datetime, os, sys
+          from xml.sax.saxutils import escape
+
+          ed_sig = sys.argv[1]
+          zip_len = sys.argv[2]
+          app_name = os.environ["APP_NAME"]
+          version = os.environ["VERSION"]
+          build_number = os.environ.get("BUILD_NUMBER") or version
+          min_sys = os.environ.get("MINIMUM_SYSTEM_VERSION") or "14.0"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          notes_url = os.environ.get("SPARKLE_RELEASE_NOTES_URL", "").strip()
+          download_url = f"https://github.com/{repo}/releases/download/v{version}/{app_name}-{version}-macos.zip"
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+          notes_line = ""
+          if notes_url:
+              notes_line = f"      <sparkle:releaseNotesLink>{escape(notes_url)}</sparkle:releaseNotesLink>\n"
+
+          xml = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+              "  <channel>\n"
+              f"    <title>{escape(app_name)}</title>\n"
+              "    <item>\n"
+              f"      <title>Version {escape(version)}</title>\n"
+              f"      <pubDate>{pub_date}</pubDate>\n"
+              f"      <sparkle:version>{escape(build_number)}</sparkle:version>\n"
+              f"      <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>\n"
+              f"      <sparkle:minimumSystemVersion>{escape(min_sys)}</sparkle:minimumSystemVersion>\n"
+              f"{notes_line}"
+              f'      <enclosure url="{escape(download_url)}" sparkle:edSignature="{escape(ed_sig)}" length="{escape(zip_len)}" type="application/octet-stream" />\n'
+              "    </item>\n"
+              "  </channel>\n"
+              "</rss>\n"
+          )
+          with open("dist/appcast.xml", "w", encoding="utf-8") as fh:
+              fh.write(xml)
+          PY
+
+      - name: Generate SHA256SUMS
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          CREATE_DMG: ${{ inputs.create_dmg }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            files=("${APP_NAME}-${VERSION}-macos.zip")
+            if [[ "$CREATE_DMG" == "true" && -f "${APP_NAME}-${VERSION}-macos.dmg" ]]; then
+              files+=("${APP_NAME}-${VERSION}-macos.dmg")
+            fi
+            shasum -a 256 "${files[@]}" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Build release notes
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          CHANGELOG_PATH: ${{ inputs.changelog_path }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/release-notes.md" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          out_path = Path(sys.argv[1])
+          app_name = os.environ["APP_NAME"]
+          version = os.environ["VERSION"]
+          changelog_path = Path(os.environ.get("CHANGELOG_PATH") or "CHANGELOG.md")
+          sha = os.environ["GITHUB_SHA"]
+
+          notes = ""
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^##\s+v?{re.escape(version)}(?:\s|$|\s*[-–—]).*$",
+                  re.MULTILINE,
+              )
+              match = pattern.search(text)
+              if match:
+                  start = match.end()
+                  next_heading = re.search(r"^##\s+", text[start:], re.MULTILINE)
+                  end = start + next_heading.start() if next_heading else len(text)
+                  notes = text[start:end].strip()
+
+          if not notes:
+              notes = f"Release {app_name} v{version}."
+
+          sums = Path("dist/SHA256SUMS").read_text(encoding="utf-8").strip()
+          body = (
+              f"{notes}\n\n"
+              f"## Verify\n\n"
+              f"Commit: `{sha}`\n\n"
+              f"```text\n{sums}\n```\n"
+          )
+          out_path.write_text(body, encoding="utf-8")
+          PY
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Collect release assets
+        id: assets
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          CREATE_DMG: ${{ inputs.create_dmg }}
+          ENABLE_SPARKLE: ${{ inputs.enable_sparkle }}
+          EXTRA_RELEASE_FILES: ${{ inputs.extra_release_files }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/${APP_NAME}-${VERSION}-macos.zip"
+            "dist/SHA256SUMS"
+          )
+          if [[ "$CREATE_DMG" == "true" ]]; then
+            assets+=("dist/${APP_NAME}-${VERSION}-macos.dmg")
+          fi
+          if [[ "$ENABLE_SPARKLE" == "true" ]]; then
+            assets+=("dist/appcast.xml")
+          fi
+          if [[ -n "$EXTRA_RELEASE_FILES" ]]; then
+            while IFS= read -r extra; do
+              extra="$(printf '%s' "$extra" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              if [[ -n "$extra" ]]; then
+                assets+=("$extra")
+              fi
+            done <<< "$EXTRA_RELEASE_FILES"
+          fi
+
+          {
+            echo "files<<EOF"
+            for asset in "${assets[@]}"; do
+              echo "$asset"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: ${{ inputs.app_name }} v${{ inputs.version }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: ${{ steps.assets.outputs.files }}
+
+      - name: Clean up signing and notarization secrets
+        if: always()
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -rf \
+            "$RUNNER_TEMP/cert.p12" \
+            "$RUNNER_TEMP/AuthKey.p8" \
+            "$RUNNER_TEMP/sparkle_ed25519.key" \
+            "$RUNNER_TEMP/${APP_NAME}-notary.zip" \
+            "$RUNNER_TEMP/dmg-stage" \
+            "$RUNNER_TEMP/sparkle"
