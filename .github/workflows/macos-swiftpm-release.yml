@@ -17,8 +17,8 @@
 # a branch push and a tag push for the same version never publish at once.
 # A rerun for a version whose release is already published checks that the
 # release has every expected asset and then succeeds without rebuilding: a
-# published (immutable) release rejects new or replaced assets. A draft left
-# by a failed run is reused: its assets are replaced and it is published.
+# published (immutable) release rejects new or replaced assets. Drafts left
+# by a failed run are deleted before building, so stale assets never ship.
 name: macOS SwiftPM Release
 
 on:
@@ -68,7 +68,7 @@ on:
         type: string
         default: CHANGELOG.md
       extra_release_files:
-        description: Optional newline-separated list of additional files to attach to the release
+        description: Optional newline-separated list of additional files to attach to the release. Each entry is a literal path whose file name is plain (no spaces or special characters, which GitHub renames on upload); globs are not supported.
         required: false
         type: string
         default: ''
@@ -143,8 +143,9 @@ jobs:
       # Reruns are idempotent. A published release cannot take new or replaced
       # assets once immutable releases are on ("Cannot delete asset from an
       # immutable release"), so when the version is already published with
-      # every expected asset this job succeeds here and later steps skip. A
-      # draft left by a failed run is reused by the publish step below.
+      # every expected asset this job succeeds here and later steps skip.
+      # Drafts for the tag left by a failed run are deleted (drafts are
+      # mutable), so the publish step creates a fresh draft at this commit.
       - name: Check for an existing release
         id: existing
         env:
@@ -152,6 +153,7 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: v${{ inputs.version }}
           BUILD_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
           CREATE_DMG: ${{ inputs.create_dmg }}
@@ -172,13 +174,16 @@ jobs:
             tag_commit="$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)"
           fi
 
-          python3 - "$releases_file" "$tag_commit" <<'PY'
+          drafts_file="$RUNNER_TEMP/stale-draft-ids.txt"
+          : > "$drafts_file"
+          python3 - "$releases_file" "$tag_commit" "$drafts_file" <<'PY'
           import json, os, sys
           from pathlib import Path
 
-          releases_path, tag_commit = sys.argv[1], sys.argv[2]
+          releases_path, tag_commit, drafts_path = sys.argv[1], sys.argv[2], sys.argv[3]
           tag = os.environ["TAG"]
           build_sha = os.environ["BUILD_SHA"]
+          event = os.environ.get("EVENT_NAME", "")
           app, version = os.environ["APP_NAME"], os.environ["VERSION"]
 
           expected = [f"{app}-{version}-macos.zip", "SHA256SUMS"]
@@ -199,14 +204,22 @@ jobs:
           published = [r for r in releases if not r["draft"]]
           drafts = sorted((r for r in releases if r["draft"]), key=lambda r: r["id"])
 
-          outputs = {"published": "false", "draft_id": ""}
+          outputs = {"published": "false"}
           if published:
               release = published[0]
               uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
               missing = [name for name in expected if name not in uploaded]
               print(f"Release {tag} is already published: {release['html_url']}")
-              if tag_commit:
-                  print(f"Tag {tag} points at {tag_commit}; this run is for {build_sha}.")
+              if tag_commit and tag_commit != build_sha:
+                  message = (
+                      f"Release {tag} was published from {tag_commit}; this commit "
+                      f"({build_sha}) was not released. Bump the version to release it."
+                  )
+                  if event == "workflow_dispatch":
+                      # A manual run asked for this commit to be released.
+                      print(f"::error::{message}")
+                      sys.exit(1)
+                  print(f"::warning::{message}")
               if missing:
                   print(
                       f"::error::Published release {tag} is missing assets {missing}. "
@@ -223,18 +236,21 @@ jobs:
                   )
                   sys.exit(1)
               if drafts:
-                  outputs["draft_id"] = str(drafts[0]["id"])
-                  print(
-                      f"Found draft release {drafts[0]['id']} for {tag} from an earlier run; "
-                      "it will be refreshed, its assets replaced, and published.",
-                  )
-              else:
-                  print(f"No release exists for {tag}; building it.")
+                  ids = [str(d["id"]) for d in drafts]
+                  Path(drafts_path).write_text("\n".join(ids) + "\n", encoding="utf-8")
+                  print(f"Deleting {len(ids)} draft release(s) for {tag} left by an earlier run: {', '.join(ids)}")
+              print(f"No published release exists for {tag}; building it.")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               for key, value in outputs.items():
                   fh.write(f"{key}={value}\n")
           PY
+
+          while IFS= read -r draft_id; do
+            [[ -n "$draft_id" ]] || continue
+            gh api -X DELETE "repos/$REPO/releases/$draft_id"
+            echo "Deleted draft release $draft_id"
+          done < "$drafts_file"
 
       - name: Select newest Xcode 16.3+
         if: ${{ steps.existing.outputs.published != 'true' }}
@@ -669,29 +685,6 @@ jobs:
             done
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-
-      # The publish action reuses the oldest draft for the tag and replaces its
-      # assets, but keeps that draft's own commit, title and notes. Point the
-      # draft at this run's commit and notes first, so publishing it creates
-      # the tag at the commit that was built.
-      - name: Refresh draft release from an earlier run
-        if: ${{ steps.existing.outputs.published != 'true' && steps.existing.outputs.draft_id != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          DRAFT_ID: ${{ steps.existing.outputs.draft_id }}
-          TAG: v${{ inputs.version }}
-          RELEASE_NAME: ${{ inputs.app_name }} v${{ inputs.version }}
-          BUILD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          gh api -X PATCH "repos/$REPO/releases/$DRAFT_ID" \
-            -f tag_name="$TAG" \
-            -f target_commitish="$BUILD_SHA" \
-            -f name="$RELEASE_NAME" \
-            -F body=@"$RUNNER_TEMP/release-notes.md" \
-            -F draft=true \
-            --jq '"Draft \(.id) now targets \(.target_commitish)"'
 
       - name: Publish GitHub Release
         if: ${{ steps.existing.outputs.published != 'true' }}
