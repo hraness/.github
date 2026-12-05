@@ -3,7 +3,7 @@
 # Builds, Developer ID signs, notarizes, staples, optionally packages a DMG
 # and Sparkle appcast.xml, generates SHA256SUMS, and publishes a GitHub Release.
 #
-# Call from a repository's release workflow (the caller owns concurrency):
+# Call from a repository's release workflow:
 #
 #   jobs:
 #     release:
@@ -12,6 +12,13 @@
 #         app_name: Vapor
 #         version: 0.2.0
 #       secrets: inherit
+#
+# The release job serializes on one concurrency group per app and version, so
+# a branch push and a tag push for the same version never publish at once.
+# A rerun for a version whose release is already published checks that the
+# release has every expected asset and then succeeds without rebuilding: a
+# published (immutable) release rejects new or replaced assets. A draft left
+# by a failed run is reused: its assets are replaced and it is published.
 name: macOS SwiftPM Release
 
 on:
@@ -95,6 +102,13 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+    # One group per app and version, without the commit SHA, so two runs for
+    # the same version (for example a branch push and a tag push) queue
+    # instead of publishing concurrently. Distinct from callers' own
+    # workflow-level groups, so it cannot deadlock against them.
+    concurrency:
+      group: macos-swiftpm-release-${{ inputs.app_name }}-v${{ inputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,7 +140,104 @@ jobs:
             exit 1
           fi
 
+      # Reruns are idempotent. A published release cannot take new or replaced
+      # assets once immutable releases are on ("Cannot delete asset from an
+      # immutable release"), so when the version is already published with
+      # every expected asset this job succeeds here and later steps skip. A
+      # draft left by a failed run is reused by the publish step below.
+      - name: Check for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: v${{ inputs.version }}
+          BUILD_SHA: ${{ github.sha }}
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ inputs.version }}
+          CREATE_DMG: ${{ inputs.create_dmg }}
+          ENABLE_SPARKLE: ${{ inputs.enable_sparkle }}
+          EXTRA_RELEASE_FILES: ${{ inputs.extra_release_files }}
+        run: |
+          set -euo pipefail
+          releases_file="$RUNNER_TEMP/existing-releases.jsonl"
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | {id, draft, html_url, target_commitish, assets: [.assets[] | {name, state}]}' \
+            > "$releases_file"
+          tag_file="$RUNNER_TEMP/existing-tag.txt"
+          gh api --paginate "repos/$REPO/git/matching-refs/tags/$TAG" \
+            --jq '.[] | select(.ref == "refs/tags/" + env.TAG) | .ref' > "$tag_file"
+          tag_commit=""
+          if [[ -s "$tag_file" ]]; then
+            # commits/<ref> dereferences annotated tags to the tagged commit.
+            tag_commit="$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)"
+          fi
+
+          python3 - "$releases_file" "$tag_commit" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          releases_path, tag_commit = sys.argv[1], sys.argv[2]
+          tag = os.environ["TAG"]
+          build_sha = os.environ["BUILD_SHA"]
+          app, version = os.environ["APP_NAME"], os.environ["VERSION"]
+
+          expected = [f"{app}-{version}-macos.zip", "SHA256SUMS"]
+          if os.environ.get("CREATE_DMG") == "true":
+              expected.append(f"{app}-{version}-macos.dmg")
+          if os.environ.get("ENABLE_SPARKLE") == "true":
+              expected.append("appcast.xml")
+          for line in os.environ.get("EXTRA_RELEASE_FILES", "").splitlines():
+              line = line.strip()
+              if line:
+                  expected.append(os.path.basename(line))
+
+          releases = [
+              json.loads(line)
+              for line in Path(releases_path).read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          published = [r for r in releases if not r["draft"]]
+          drafts = sorted((r for r in releases if r["draft"]), key=lambda r: r["id"])
+
+          outputs = {"published": "false", "draft_id": ""}
+          if published:
+              release = published[0]
+              uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
+              missing = [name for name in expected if name not in uploaded]
+              print(f"Release {tag} is already published: {release['html_url']}")
+              if tag_commit:
+                  print(f"Tag {tag} points at {tag_commit}; this run is for {build_sha}.")
+              if missing:
+                  print(
+                      f"::error::Published release {tag} is missing assets {missing}. "
+                      "A published release cannot take new assets; cut a new version.",
+                  )
+                  sys.exit(1)
+              print(f"It has every expected asset ({', '.join(expected)}); skipping the rebuild.")
+              outputs["published"] = "true"
+          else:
+              if tag_commit and tag_commit != build_sha:
+                  print(
+                      f"::error::Tag {tag} already points at {tag_commit}, but this run builds "
+                      f"{build_sha}. Release from the tagged commit or choose a new version.",
+                  )
+                  sys.exit(1)
+              if drafts:
+                  outputs["draft_id"] = str(drafts[0]["id"])
+                  print(
+                      f"Found draft release {drafts[0]['id']} for {tag} from an earlier run; "
+                      "it will be refreshed, its assets replaced, and published.",
+                  )
+              else:
+                  print(f"No release exists for {tag}; building it.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+          PY
+
       - name: Select newest Xcode 16.3+
+        if: ${{ steps.existing.outputs.published != 'true' }}
         run: |
           set -euo pipefail
           best_app="$(python3 - <<'PY'
@@ -167,6 +278,7 @@ jobs:
           xcrun notarytool --version
 
       - name: Import Developer ID signing certificate
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
@@ -215,6 +327,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build and bundle app
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           BUNDLE_SCRIPT: ${{ inputs.bundle_script }}
@@ -259,6 +372,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "dist/${APP_NAME}.app"
 
       - name: Prepare notarization key
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
         run: |
@@ -289,6 +403,7 @@ jobs:
           PY
 
       - name: Notarize, staple, and archive .app
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
@@ -318,7 +433,7 @@ jobs:
           ditto -c -k --norsrc --noextattr --noacl --keepParent "dist/${APP_NAME}.app" "$release_zip"
 
       - name: Create, sign, notarize, and staple .dmg
-        if: ${{ inputs.create_dmg }}
+        if: ${{ inputs.create_dmg && steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
@@ -360,7 +475,7 @@ jobs:
           xcrun stapler validate "$dmg_path"
 
       - name: Sign Sparkle update and generate appcast.xml
-        if: ${{ inputs.enable_sparkle }}
+        if: ${{ inputs.enable_sparkle && steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
@@ -369,6 +484,10 @@ jobs:
           SPARKLE_RELEASE_NOTES_URL: ${{ inputs.sparkle_release_notes_url }}
           SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
           SPARKLE_TOOLS_VERSION: 2.7.0
+          # sha256 of Sparkle-2.7.0.tar.xz from the sparkle-project/Sparkle 2.7.0
+          # GitHub release (13339780 bytes), computed 2026-12-05 from the exact
+          # download URL below. Change it together with SPARKLE_TOOLS_VERSION.
+          SPARKLE_TOOLS_SHA256: 09fed60cca507d2dc542c86c22e525598af5483954a5c66366ce039647ec88e9
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -385,6 +504,7 @@ jobs:
             mkdir -p "$sparkle_dir"
             curl -fsSLo "$sparkle_dir/Sparkle.tar.xz" \
               "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_TOOLS_VERSION}/Sparkle-${SPARKLE_TOOLS_VERSION}.tar.xz"
+            echo "$SPARKLE_TOOLS_SHA256  $sparkle_dir/Sparkle.tar.xz" | shasum -a 256 -c -
             tar -xf "$sparkle_dir/Sparkle.tar.xz" -C "$sparkle_dir"
             sign_update="$sparkle_dir/bin/sign_update"
           fi
@@ -448,6 +568,7 @@ jobs:
           PY
 
       - name: Generate SHA256SUMS
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
@@ -465,6 +586,7 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Build release notes
+        if: ${{ steps.existing.outputs.published != 'true' }}
         env:
           APP_NAME: ${{ inputs.app_name }}
           VERSION: ${{ inputs.version }}
@@ -511,6 +633,7 @@ jobs:
           cat "$RUNNER_TEMP/release-notes.md"
 
       - name: Collect release assets
+        if: ${{ steps.existing.outputs.published != 'true' }}
         id: assets
         env:
           APP_NAME: ${{ inputs.app_name }}
@@ -547,10 +670,39 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # The publish action reuses the oldest draft for the tag and replaces its
+      # assets, but keeps that draft's own commit, title and notes. Point the
+      # draft at this run's commit and notes first, so publishing it creates
+      # the tag at the commit that was built.
+      - name: Refresh draft release from an earlier run
+        if: ${{ steps.existing.outputs.published != 'true' && steps.existing.outputs.draft_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRAFT_ID: ${{ steps.existing.outputs.draft_id }}
+          TAG: v${{ inputs.version }}
+          RELEASE_NAME: ${{ inputs.app_name }} v${{ inputs.version }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/$REPO/releases/$DRAFT_ID" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$BUILD_SHA" \
+            -f name="$RELEASE_NAME" \
+            -F body=@"$RUNNER_TEMP/release-notes.md" \
+            -F draft=true \
+            --jq '"Draft \(.id) now targets \(.target_commitish)"'
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        if: ${{ steps.existing.outputs.published != 'true' }}
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ inputs.version }}
+          # Create the tag at the commit this job built, not at the default
+          # branch head when the release is published. GitHub ignores it when
+          # the tag already exists; the existing-release check above fails
+          # the job if that tag points at a different commit.
+          target_commitish: ${{ github.sha }}
           name: ${{ inputs.app_name }} v${{ inputs.version }}
           body_path: ${{ runner.temp }}/release-notes.md
           files: ${{ steps.assets.outputs.files }}
