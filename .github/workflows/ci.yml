@@ -48,12 +48,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-yaml
       - name: Python unit tests
         run: python3 -m unittest discover -s tests -v
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Check the marked current-product list
-        uses: hraness/product-skills/actions/check-profile@cd69903e560dd11c51727796035df8e0a9a09fa4 # v0.1.145: accepts OH on ohputer.com and oh.computer
+        uses: hraness/product-skills/actions/check-profile@913643420b291f02ed7e5638f1b43b14464c0bcd # v0.1.145: accepts OH on ohputer.com and oh.computer
       - name: npm visibility action tests
         run: node --test actions/npm-visible/index.test.mjs
       - name: Dependency audit action tests
