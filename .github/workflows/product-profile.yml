@@ -35,7 +35,7 @@ jobs:
       contents: read
       checks: read
     steps:
-      - uses: hraness/product-skills/actions/sync-profile@cd69903e560dd11c51727796035df8e0a9a09fa4 # v0.1.145: accepts OH on ohputer.com and oh.computer
+      - uses: hraness/product-skills/actions/sync-profile@913643420b291f02ed7e5638f1b43b14464c0bcd # v0.1.145: accepts OH on ohputer.com and oh.computer
         with:
           mode: ${{ github.event_name == 'workflow_run' && 'deliver' || 'refresh' }}
           check-workflow: ci.yml
