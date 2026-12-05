@@ -221,6 +221,9 @@ jobs:
           VERSION: ${{ inputs.version }}
           BUILD_NUMBER: ${{ inputs.build_number }}
           MINIMUM_SYSTEM_VERSION: ${{ inputs.minimum_system_version }}
+          # Bundle scripts that admit pinned release artifacts read the GitHub API;
+          # anonymous calls from shared hosted-runner IPs hit the rate limit.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist
